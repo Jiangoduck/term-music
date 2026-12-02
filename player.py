@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import shutil
 import signal
 import socket
@@ -13,25 +14,76 @@ IS_WINDOWS = os.name == "nt"
 
 
 def find_binary(name):
+    if IS_WINDOWS:
+        exe_name = name if name.lower().endswith(".exe") else name + ".exe"
+        bases = []
+        if getattr(sys, "frozen", False):
+            bases.append(os.path.dirname(sys.executable))
+        bases.append(os.path.dirname(os.path.abspath(__file__)))
+        for base in bases:
+            candidate = os.path.join(base, exe_name)
+            if os.path.exists(candidate):
+                return candidate
+        return shutil.which(exe_name)
     path = shutil.which(name)
     if path:
         return path
-    if getattr(sys, "frozen", False):
-        base = os.path.dirname(sys.executable)
-    else:
-        base = os.path.dirname(os.path.abspath(__file__))
-    candidates = [name + ".exe", name] if IS_WINDOWS else [name]
-    for candidate in candidates:
-        full = os.path.join(base, candidate)
-        if os.path.exists(full):
-            return full
-    return None
+    base = os.path.dirname(os.path.abspath(__file__))
+    candidate = os.path.join(base, name)
+    return candidate if os.path.exists(candidate) else None
 
 
 def popen_kwargs():
     if IS_WINDOWS and hasattr(subprocess, "CREATE_NO_WINDOW"):
         return {"creationflags": subprocess.CREATE_NO_WINDOW}
     return {}
+
+
+if IS_WINDOWS:
+    import ctypes
+    from ctypes import wintypes
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    _CreateFileW = _kernel32.CreateFileW
+    _CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    _CreateFileW.restype = wintypes.HANDLE
+
+    _PeekNamedPipe = _kernel32.PeekNamedPipe
+    _PeekNamedPipe.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD,
+    ]
+    _PeekNamedPipe.restype = wintypes.BOOL
+
+    _ReadFile = _kernel32.ReadFile
+    _ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        wintypes.LPDWORD, wintypes.LPVOID,
+    ]
+    _ReadFile.restype = wintypes.BOOL
+
+    _WriteFile = _kernel32.WriteFile
+    _WriteFile.argtypes = [
+        wintypes.HANDLE, ctypes.c_char_p, wintypes.DWORD,
+        wintypes.LPDWORD, wintypes.LPVOID,
+    ]
+    _WriteFile.restype = wintypes.BOOL
+
+    _CloseHandle = _kernel32.CloseHandle
+    _CloseHandle.argtypes = [wintypes.HANDLE]
+    _CloseHandle.restype = wintypes.BOOL
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    def valid_handle(handle):
+        return handle not in (None, -1, INVALID_HANDLE_VALUE)
 
 
 class NullPlayer:
@@ -188,6 +240,8 @@ class MpvPlayer:
         self._lock = threading.Lock()
         self._reader = None
         self._stop = False
+        self._win_handle = None
+        self._send_queue = None
 
     def active(self):
         return self.proc is not None and self.proc.poll() is None and (self.loaded or self.pending)
@@ -222,19 +276,21 @@ class MpvPlayer:
                 stderr=subprocess.DEVNULL, **popen_kwargs(),
             )
             handle = None
-            for _ in range(40):
+            for _ in range(60):
                 if self.proc.poll() is not None:
                     break
-                try:
-                    handle = os.open(pipe, os.O_RDWR | getattr(os, "O_BINARY", 0))
+                candidate = _CreateFileW(pipe, GENERIC_READ | GENERIC_WRITE, 0, None,
+                                         OPEN_EXISTING, 0, None)
+                if valid_handle(candidate):
+                    handle = candidate
                     break
-                except OSError:
-                    time.sleep(0.05)
+                time.sleep(0.05)
             if handle is None:
-                self.error = "mpv 启动失败"
+                self.error = "mpv 启动失败（命名管道）"
                 self.stop()
                 return False
-            self.sock = handle
+            self._win_handle = handle
+            self.sock = 1
             self.sock_path = pipe
         else:
             fd, path = tempfile.mkstemp(prefix="tmplayer-mpv-", suffix=".sock")
@@ -272,7 +328,9 @@ class MpvPlayer:
             self.sock = sock
             self.sock_path = path
         self._stop = False
-        self._reader = threading.Thread(target=self._read_loop, daemon=True)
+        self._send_queue = queue.Queue() if IS_WINDOWS else None
+        target = self._win_ipc_loop if IS_WINDOWS else self._read_loop
+        self._reader = threading.Thread(target=target, daemon=True)
         self._reader.start()
         for idx, prop in enumerate(("time-pos", "duration", "pause", "idle-active"), start=1):
             self._send(["observe_property", idx, prop])
@@ -282,12 +340,13 @@ class MpvPlayer:
         if self.sock is None:
             return
         line = (json.dumps({"command": command}) + "\n").encode()
+        if IS_WINDOWS:
+            if self._send_queue is not None:
+                self._send_queue.put(line)
+            return
         with self._lock:
             try:
-                if IS_WINDOWS:
-                    os.write(self.sock, line)
-                else:
-                    self.sock.sendall(line)
+                self.sock.sendall(line)
             except (OSError, ValueError):
                 pass
 
@@ -296,10 +355,7 @@ class MpvPlayer:
         sock = self.sock
         while not self._stop and sock is not None:
             try:
-                if IS_WINDOWS:
-                    chunk = os.read(sock, 4096)
-                else:
-                    chunk = sock.recv(4096)
+                chunk = sock.recv(4096)
             except (OSError, ValueError):
                 break
             if not chunk:
@@ -311,6 +367,52 @@ class MpvPlayer:
                     self._handle(json.loads(line))
                 except Exception:
                     continue
+
+    def _win_write(self, data):
+        handle = self._win_handle
+        if not handle:
+            return False
+        offset = 0
+        while offset < len(data):
+            written = wintypes.DWORD(0)
+            if not _WriteFile(handle, data[offset:], len(data) - offset,
+                              ctypes.byref(written), None) or written.value == 0:
+                return False
+            offset += written.value
+        return True
+
+    def _win_ipc_loop(self):
+        buf = b""
+        while not self._stop and self._win_handle:
+            try:
+                while True:
+                    data = self._send_queue.get_nowait()
+                    if not self._win_write(data):
+                        self._stop = True
+                        break
+            except queue.Empty:
+                pass
+            if self._stop:
+                break
+            available = wintypes.DWORD(0)
+            if not _PeekNamedPipe(self._win_handle, None, 0, None,
+                                  ctypes.byref(available), None):
+                break
+            if available.value:
+                read = wintypes.DWORD(0)
+                buffer = ctypes.create_string_buffer(available.value)
+                if not _ReadFile(self._win_handle, buffer, available.value,
+                                 ctypes.byref(read), None):
+                    break
+                buf += buffer.raw[:read.value]
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    try:
+                        self._handle(json.loads(line))
+                    except Exception:
+                        continue
+            else:
+                time.sleep(0.01)
 
     def _handle(self, msg):
         event = msg.get("event")
@@ -369,25 +471,30 @@ class MpvPlayer:
 
     def stop(self):
         self._stop = True
-        sock = self.sock
-        self.sock = None
-        if sock is not None:
-            data = (json.dumps({"command": ["quit"]}) + "\n").encode()
-            try:
-                with self._lock:
-                    if IS_WINDOWS:
-                        os.write(sock, data)
-                    else:
+        if IS_WINDOWS:
+            self.sock = None
+            handle = self._win_handle
+            self._win_handle = None
+            if handle:
+                try:
+                    _CloseHandle(handle)
+                except Exception:
+                    pass
+            self._send_queue = None
+        else:
+            sock = self.sock
+            self.sock = None
+            if sock is not None:
+                data = (json.dumps({"command": ["quit"]}) + "\n").encode()
+                try:
+                    with self._lock:
                         sock.sendall(data)
-            except (OSError, ValueError):
-                pass
-            try:
-                if IS_WINDOWS:
-                    os.close(sock)
-                else:
+                except (OSError, ValueError):
+                    pass
+                try:
                     sock.close()
-            except (OSError, ValueError):
-                pass
+                except (OSError, ValueError):
+                    pass
         proc = self.proc
         self.proc = None
         if proc is not None and proc.poll() is None:

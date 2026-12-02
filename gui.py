@@ -27,7 +27,7 @@ import config
 import lrc
 import sources
 import store
-from player import FFplayPlayer, MpvPlayer
+from player import FFplayPlayer, MpvPlayer, find_binary
 from spectrum import Spectrum
 
 try:
@@ -544,7 +544,7 @@ class MainWindow(QMainWindow):
         self.bridge.recommend_ready.connect(self.on_recommend_ready)
         self.bridge.import_ready.connect(self.on_import_ready)
 
-        self.player = MpvPlayer() if shutil.which("mpv") else FFplayPlayer()
+        self.player = MpvPlayer() if find_binary("mpv") else FFplayPlayer()
         self.spectrum = Spectrum()
         self.spectrum_started = False
         self.now = None
@@ -1847,8 +1847,16 @@ def main():
                     window.play_track(track)
 
         def report():
-            print(f"SELFTEST slider={window.slider.value()} max={window.slider.maximum()} "
-                  f"now={window.now.title if window.now else None}", flush=True)
+            line = (f"SELFTEST slider={window.slider.value()} max={window.slider.maximum()} "
+                    f"now={window.now.title if window.now else None}")
+            print(line, flush=True)
+            log_path = os.environ.get("TMPLAYER_SELFTEST_LOG")
+            if log_path:
+                try:
+                    with open(log_path, "a", encoding="utf-8") as handle:
+                        handle.write(line + "\n")
+                except OSError:
+                    pass
             window.close()
 
         QTimer.singleShot(300, start_play)
