@@ -23,6 +23,7 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
 
+import browser_import
 import config
 import lrc
 import sources
@@ -530,6 +531,10 @@ class SeekSlider(QSlider):
 
 
 class MainWindow(QMainWindow):
+    qq_refreshed = pyqtSignal(object, bool)
+    ne_refreshed = pyqtSignal(object, bool)
+    browser_ready = pyqtSignal(object)
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("tmplayer")
@@ -566,6 +571,9 @@ class MainWindow(QMainWindow):
         self.full_lyrics = None
         self.ne = sources.Netease()
         self.qq = sources.QQ()
+        self.qq_refreshed.connect(self.on_qq_refreshed)
+        self.ne_refreshed.connect(self.on_ne_refreshed)
+        self.browser_ready.connect(self.on_browser_ready)
 
         self._build_ui()
         self._load_playlists()
@@ -587,6 +595,15 @@ class MainWindow(QMainWindow):
         QApplication.instance().installEventFilter(self)
         self.table.setFocus()
         QTimer.singleShot(1500, self.maybe_daily)
+        self.qq_timer = QTimer(self)
+        self.qq_timer.timeout.connect(self.refresh_qq_key)
+        self.qq_timer.start(6 * 3600 * 1000)
+        QTimer.singleShot(1800, self.refresh_qq_key)
+        self.ne_timer = QTimer(self)
+        self.ne_timer.timeout.connect(self.refresh_ne_key)
+        self.ne_timer.start(24 * 3600 * 1000)
+        QTimer.singleShot(2200, self.refresh_ne_key)
+        QTimer.singleShot(3000, lambda: self.import_browser(auto=True))
 
     def _build_ui(self):
         central = QWidget()
@@ -606,9 +623,11 @@ class MainWindow(QMainWindow):
         daily_btn.clicked.connect(self.load_daily)
         rec_btn = QPushButton("推荐歌单")
         rec_btn.clicked.connect(self.load_recommend_playlists)
-        self.login_label = QLabel(
-            f"网易{'✓' if self.ne.logged_in else '✗'}  QQ{'✓' if self.qq.logged_in else '✗'}")
+        self.login_label = QLabel(self.login_text())
         self.login_label.setStyleSheet("color:#8fe3b0;")
+        browser_btn = QPushButton("浏览器导入")
+        browser_btn.setToolTip("自动读取 Chrome/Edge/Firefox 已登录的 VIP 账号")
+        browser_btn.clicked.connect(self.import_browser)
         login_btn = QPushButton("登录")
         login_btn.clicked.connect(self.show_login_dialog)
         top.addWidget(self.search, 1)
@@ -616,6 +635,7 @@ class MainWindow(QMainWindow):
         top.addWidget(add_btn)
         top.addWidget(daily_btn)
         top.addWidget(rec_btn)
+        top.addWidget(browser_btn)
         top.addWidget(login_btn)
         top.addWidget(self.login_label)
         outer.addLayout(top)
@@ -830,10 +850,113 @@ class MainWindow(QMainWindow):
         self.status.setText(f"找到 {len(results)} 条，双击加入当前歌单")
         self.table.setFocus()
 
+    def login_text(self):
+        ne = ("网易✓" if self.ne.logged_in and self.ne.key_ok is not False
+              else ("网易!" if self.ne.logged_in else "网易✗"))
+        qq = ("QQ✓" if self.qq.logged_in and self.qq.key_ok is not False
+              else ("QQ!" if self.qq.logged_in else "QQ✗"))
+        return f"{ne}  {qq}"
+
     def update_login_label(self):
-        self.login_label.setText(
-            f"网易{'✓' if self.ne.logged_in else '✗'}  QQ{'✓' if self.qq.logged_in else '✗'}"
-        )
+        self.login_label.setText(self.login_text())
+        expired = ((self.ne.logged_in and self.ne.key_ok is False) or
+                   (self.qq.logged_in and self.qq.key_ok is False))
+        self.login_label.setStyleSheet("color:#e0b050;" if expired else "color:#8fe3b0;")
+
+    def refresh_qq_key(self):
+        if self.closing or not self.qq.logged_in:
+            return
+        qq = self.qq
+
+        def work():
+            ok = qq.ensure_fresh()
+            try:
+                self.qq_refreshed.emit(qq, bool(ok))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_qq_refreshed(self, qq, ok):
+        if self.closing or qq is not self.qq:
+            return
+        self.qq.key_ok = ok
+        self.update_login_label()
+        if not ok:
+            self.status.setText("QQ 登录已过期，请重新登录")
+
+    def refresh_ne_key(self):
+        if self.closing or not self.ne.logged_in:
+            return
+        ne = self.ne
+
+        def work():
+            ok = ne.ensure_fresh()
+            try:
+                self.ne_refreshed.emit(ne, bool(ok))
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_ne_refreshed(self, ne, ok):
+        if self.closing or ne is not self.ne:
+            return
+        self.ne.key_ok = ok
+        self.update_login_label()
+        if not ok:
+            self.status.setText("网易登录已过期，请重新登录")
+
+    def import_browser(self, auto=False):
+        if self.closing:
+            return
+        if not auto:
+            self.status.setText("正在扫描浏览器登录态…")
+
+        def work():
+            try:
+                import browser_import
+                result = browser_import.import_best()
+            except Exception as exc:
+                result = {"error": repr(exc), "changed": False, "qq": None, "netease": None}
+            result["auto"] = auto
+            try:
+                self.browser_ready.emit(result)
+            except RuntimeError:
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_browser_ready(self, result):
+        if self.closing:
+            return
+        if result.get("changed"):
+            self.ne = sources.Netease()
+            self.qq = sources.QQ()
+            self.update_login_label()
+            parts = []
+            for key, label in (("qq", "QQ"), ("netease", "网易")):
+                item = result.get(key)
+                if item:
+                    if item.get("saved"):
+                        parts.append(f"{label}: {item['nick']}{' VIP' if item['vip'] else ''}（{item['browser']}）")
+                    else:
+                        parts.append(f"{label}: 浏览器账号 {item['nick']} 未切换（保留当前）")
+            if not result.get("netease") and self.ne.logged_in:
+                try:
+                    info = self.ne.vip_info()
+                except Exception:
+                    info = {}
+                nick = info.get("nick") or "当前账号"
+                parts.append(f"网易: {nick}{' VIP' if info.get('vip') else ''}（保留）")
+            self.status.setText("浏览器导入：" + "；".join(parts) if parts else "浏览器登录态已更新")
+            return
+        if result.get("auto"):
+            return
+        if result.get("error"):
+            self.status.setText("浏览器导入失败：" + result["error"])
+        else:
+            self.status.setText("浏览器里没找到可用的 VIP 登录")
 
     def show_login_dialog(self):
         dialog = QDialog(self)
@@ -902,6 +1025,7 @@ class MainWindow(QMainWindow):
         except OSError:
             pass
         self.ne = sources.Netease()
+        QTimer.singleShot(0, self.refresh_ne_key)
         who = ""
         try:
             data = self.ne._get("/api/nuser/account/get", {})
@@ -932,6 +1056,7 @@ class MainWindow(QMainWindow):
             pass
         self.qq = sources.QQ()
         self.update_login_label()
+        QTimer.singleShot(0, self.refresh_qq_key)
         return "QQ cookie 已保存" if self.qq.logged_in else "已保存，但未识别为登录状态"
 
     def maybe_daily(self):
@@ -1324,7 +1449,8 @@ class MainWindow(QMainWindow):
             except Exception:
                 url = None
             if not url:
-                bridge.play_failed.emit("取流失败：VIP/无版权或需登录")
+                message = getattr(source, "last_error", "") or "取流失败：VIP/无版权或需登录"
+                bridge.play_failed.emit(message)
                 return
             try:
                 data = source.lyrics(track)

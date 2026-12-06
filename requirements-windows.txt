@@ -2,3 +2,4 @@ PyQt6
 requests
 tzdata
 pyinstaller
+browser-cookie3

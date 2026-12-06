@@ -16,6 +16,7 @@
 - **每日推荐**：中国时间每天 12:00 自动覆盖；网易个性化每日 + QQ 推荐歌单抽歌混合
 - **推荐歌单**：同时拉取网易 + QQ 推荐歌单，选择后导入本地
 - **登录**：网易短信 / 扫码 / 密码 / 浏览器 Cookie；QQ 浏览器 Cookie
+- **浏览器导入**：自动扫描 Chrome / Chromium / Edge / Firefox（含多配置），优先导入网易 VIP；QQ 导入登录，会员状态以取流权限为准
 - **播放**：mpv IPC（Unix socket / Windows 命名管道），支持暂停、seek、音量、上一首/下一首、自动下一首
 - **随机播放**：固定洗牌队列，上一首回到序列里的前一格
 - **歌词**：LRC / 网易逐字 yrc；逐字高亮、翻译、封面主题色
@@ -45,7 +46,8 @@ sudo apt install -y \
 - `cava`：频谱（可选，没有则歌词面板不显示频谱）
 - `ffmpeg`：提供 ffplay 兜底（mpv 缺失时用）
 - `qrencode`：TUI 扫码登录
-- 其他发行版安装对应包；也可以 `pip install PyQt6 requests cryptography`（但不建议混用系统 PyQt6）
+- `browser-cookie3`：浏览器登录态自动导入（可选；`pip install browser-cookie3`）
+- 其他发行版安装对应包；也可以 `pip install PyQt6 requests cryptography browser-cookie3`（但不建议混用系统 PyQt6）
 
 GUI 需要 X11/Wayland 和 PulseAudio/PipeWire。
 
@@ -70,10 +72,16 @@ python3 gui.py           # GUI
 
 ### GUI
 
-右上角 **「登录」** 按钮，粘贴 Cookie：
+右上角 **「浏览器导入」** 会自动读取本机浏览器里已登录的网易/QQ 账号，优先选 VIP；启动时也会自动扫描一次。也可以手动 **「登录」** 粘贴 Cookie：
 
 - **网易云**：登录 `https://music.163.com` → F12 → Application/存储 → Cookies → `https://music.163.com` → 复制 **`MUSIC_U`**
 - **QQ 音乐**：登录 `https://y.qq.com` → F12 → Network → 任意请求 → Request Headers → 复制整行 `Cookie`，需要含 `uin`、`qqmusic_key` 或 `qm_keyst`
+
+QQ 的 `qqmusic_key` 通常只有 1–3 天有效期；应用启动时和每 6 小时会尝试续期。部分浏览器 Cookie 不支持 `QQLogin` 续期，只要 key 仍然有效就保持 `QQ✓`；只有校验失败才显示 `QQ!`，需要重新粘 Cookie。网易 `MUSIC_U` 有效期较长，应用启动时和每 24 小时会调用 `login/token/refresh` 刷新；刷新/校验失败显示 `网易!`，用短信/扫码/Cookie 重登即可。
+
+浏览器导入会读取 Chrome/Chromium/Edge/Firefox 的多个配置目录，只取 `music.163.com` / `qq.com` 域下的登录 cookie，不上传、不打印；网易用 `vipType` 判断 VIP，同一个平台有多个账号时优先导入 VIP。QQ 的 `lvinfo` 只是“我的会员”入口，不能用来判断会员是否有效；QQ 会员状态以实际取流权限为准。
+
+VIP 歌曲还受账号会员、数字专辑和版权限制。登录正常但原版 VIP 歌无法播放（QQ vkey 返回 `104003`）时，先确认该账号有对应会员或已购买；海外网络也可能被 QQ 音乐地区限制，这不是 key 过期。
 
 ### TUI
 
@@ -86,6 +94,7 @@ python3 gui.py           # GUI
 ./tmplayer cookie netease         # 粘贴 MUSIC_U
 ./tmplayer cookie netease --firefox  # 从 Firefox 读取
 ./tmplayer cookie qq              # 粘贴 QQ Cookie
+./tmplayer browser                # 自动导入 Chrome/Edge/Firefox 已登录 VIP
 ```
 
 Cookie 保存在：

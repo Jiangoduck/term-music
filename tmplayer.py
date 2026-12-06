@@ -2,10 +2,12 @@ import curses
 import shutil
 import signal
 import sys
+import threading
 import time
 import unicodedata
 
 import auth
+import browser_import
 import config
 import lrc
 import sources
@@ -74,6 +76,10 @@ class State:
         self.msg_until = 0.0
         self.ne = sources.Netease()
         self.qq = sources.QQ()
+        if self.qq.logged_in:
+            threading.Thread(target=self.qq.ensure_fresh, daemon=True).start()
+        if self.ne.logged_in:
+            threading.Thread(target=self.ne.ensure_fresh, daemon=True).start()
         self.player = MpvPlayer() if shutil.which("mpv") else FFplayPlayer()
         self.now = None
         self.started = 0.0
@@ -103,7 +109,15 @@ class State:
     def reload_sources(self):
         self.ne = sources.Netease()
         self.qq = sources.QQ()
-        self.say(f"刷新登录态: 网易{'✓' if self.ne.logged_in else '✗'} QQ{'✓' if self.qq.logged_in else '✗'}")
+        if self.qq.logged_in:
+            threading.Thread(target=self.qq.ensure_fresh, daemon=True).start()
+        if self.ne.logged_in:
+            threading.Thread(target=self.ne.ensure_fresh, daemon=True).start()
+        ne = ("网易✓" if self.ne.logged_in and self.ne.key_ok is not False
+              else ("网易!" if self.ne.logged_in else "网易✗"))
+        qq = ("QQ✓" if self.qq.logged_in and self.qq.key_ok is not False
+              else ("QQ!" if self.qq.logged_in else "QQ✗"))
+        self.say(f"刷新登录态: {ne} {qq}")
 
     def switch(self, step):
         if not self.names:
@@ -158,7 +172,7 @@ class State:
         except Exception:
             url = None
         if not url:
-            self.say("取流失败：可能 VIP/无版权，填 cookie 后重试", 4)
+            self.say(getattr(src, "last_error", "") or "取流失败：VIP/无版权，或 QQ key 已过期", 4)
             return
         if self.player.play(url, track):
             self.now = track
@@ -421,8 +435,10 @@ def draw(scr, st):
     if st.mode == "results":
         head = f" 搜索「{st.query}」 {len(items)} 条   Enter=加入歌单  Esc=返回"
     else:
-        ne = "网易✓" if st.ne.logged_in else "网易✗"
-        qq = "QQ✓" if st.qq.logged_in else "QQ✗"
+        ne = ("网易✓" if st.ne.logged_in and st.ne.key_ok is not False
+              else ("网易!" if st.ne.logged_in else "网易✗"))
+        qq = ("QQ✓" if st.qq.logged_in and st.qq.key_ok is not False
+              else ("QQ!" if st.qq.logged_in else "QQ✗"))
         head = f" 歌单 {st.current} · {len(items)} 首 · {ne} {qq} · {st.player.name}"
     scr.addnstr(0, 0, pad(fit(head, w - 1), w - 1), w - 1, curses.A_REVERSE)
 
@@ -665,6 +681,7 @@ HELP = """终端音乐播放器（网易云 + QQ 音乐，混合本地歌单）
   tmplayer cookie [netease]     用浏览器 cookie 登录网易云
   tmplayer cookie qq            用浏览器 cookie 登录 QQ 音乐
   tmplayer cookie netease --firefox   直接从 Firefox 读 cookie
+  tmplayer browser              自动导入 Chrome/Edge/Firefox 已登录 VIP 账号
   tmplayer import [netease]     把账号里的歌单导入本地
   tmplayer import qq            导入 QQ 账号歌单（需 QQ cookie）
   tmplayer help                 显示本帮助
@@ -714,6 +731,20 @@ def main():
     if args and args[0] == "import":
         target = args[1] if len(args) > 1 and not args[1].startswith("-") else "netease"
         raise SystemExit(0 if import_platform(target) else 1)
+    if args and args[0] == "browser":
+        import browser_import
+        result = browser_import.import_best()
+        for key, label in (("qq", "QQ"), ("netease", "网易")):
+            item = result.get(key)
+            if item:
+                suffix = "" if item.get("saved") else "（未切换，保留当前）"
+                print(f"{label}: {item['nick']}{' VIP' if item['vip'] else ''}（{item['browser']}）{suffix}")
+            else:
+                print(f"{label}: 未找到浏览器登录")
+        if result.get("error"):
+            print("错误:", result["error"])
+        print("已保存" if result.get("changed") else "未更改")
+        raise SystemExit(0 if result.get("changed") else 1)
     if args and args[0] == "cookie":
         target = args[1] if len(args) > 1 and not args[1].startswith("-") else "netease"
         from_firefox = "--firefox" in args

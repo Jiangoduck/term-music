@@ -1,12 +1,32 @@
 import base64
+import hashlib
 import json
+import os
+import random
+import string
+import threading
 import time
+import urllib.parse
 
 import requests
 
 import config
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
+
+_QQ_REFRESH_AT = 0.0
+_QQ_REFRESH_INTERVAL = 6 * 3600
+_QQ_REFRESH_LOCK = threading.Lock()
+_NE_REFRESH_AT = 0.0
+_NE_REFRESH_INTERVAL = 24 * 3600
+_NE_REFRESH_LOCK = threading.Lock()
+
+
+def _qq_sign(data):
+    raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.md5(("CJBPACrRuNy7" + raw).encode("utf-8")).hexdigest()
+    nonce = "a" + "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(12))
+    return "zz" + nonce + digest
 
 
 def _thumb(url, size=300):
@@ -73,14 +93,118 @@ class Netease:
     name = "netease"
     BASE = "https://music.163.com"
 
-    def __init__(self):
+    def __init__(self, raw=None):
+        raw = raw if raw is not None else (config.load_cookies().get("netease") or {})
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": UA, "Referer": self.BASE + "/"})
         self.logged_in = False
-        for key, value in (config.load_cookies().get("netease") or {}).items():
+        self.last_error = ""
+        self.key_ok = None
+        for key, value in raw.items():
             if value:
                 self.session.cookies.set(key, str(value), domain=".music.163.com")
                 self.logged_in = True
+
+    def refresh(self):
+        cookies = {k: str(v) for k, v in (config.load_cookies().get("netease") or {}).items() if v}
+        music_u = cookies.get("MUSIC_U", "")
+        if not music_u:
+            self.last_error = "网易未登录"
+            self.key_ok = False
+            return False
+        now = int(time.time() * 1000)
+        header = {
+            "osver": "Microsoft-Windows-10-Professional-build-19045-64bit",
+            "deviceId": "tmplayer",
+            "os": "pc",
+            "appver": "3.1.17.204416",
+            "versioncode": "140",
+            "mobilename": "",
+            "buildver": str(now)[:10],
+            "resolution": "1920x1080",
+            "__csrf": cookies.get("__csrf", ""),
+            "channel": "netease",
+            "requestId": f"{now}_{random.randint(0, 9999):04d}",
+            "MUSIC_U": music_u,
+        }
+        if cookies.get("NMTID"):
+            header["NMTID"] = cookies["NMTID"]
+        cookie_header = "; ".join(f"{k}={v}" for k, v in header.items())
+        try:
+            r = self.session.post(
+                "https://music.163.com/api/login/token/refresh",
+                data={},
+                headers={"Cookie": cookie_header, "User-Agent": UA,
+                         "Referer": self.BASE + "/"},
+                timeout=15,
+            )
+            j = r.json()
+        except Exception as exc:
+            self.last_error = repr(exc)
+            self.key_ok = False
+            return False
+        if j.get("code") != 200:
+            try:
+                who = self._get("/api/nuser/account/get", {}).get("profile", {}).get("nickname")
+            except Exception:
+                who = ""
+            if who:
+                self.last_error = f"网易刷新返回 code {j.get('code')}，当前登录仍有效"
+                self.key_ok = True
+                return True
+            self.last_error = f"网易刷新失败（code {j.get('code')}），请重新登录"
+            self.key_ok = False
+            return False
+        found = {}
+        for cookie in r.cookies:
+            if cookie.name in ("MUSIC_U", "MUSIC_A", "__csrf", "NMTID"):
+                found[cookie.name] = cookie.value
+        current = config.load_cookies().get("netease") or {}
+        changed = False
+        for name, value in found.items():
+            if current.get(name) != value:
+                changed = True
+            self.session.cookies.set(name, value, domain=".music.163.com")
+        if changed:
+            fresh = config.load_cookies()
+            fresh.setdefault("netease", {}).update(found)
+            config.save_json(config.COOKIES_FILE, fresh)
+            try:
+                os.chmod(config.COOKIES_FILE, 0o600)
+            except OSError:
+                pass
+        self.logged_in = True
+        self.key_ok = True
+        self.last_error = ""
+        return True
+
+    def vip_info(self):
+        try:
+            j = self._get("/api/nuser/account/get", {})
+        except Exception as exc:
+            self.last_error = repr(exc)
+            return {}
+        prof = j.get("profile") or {}
+        return {
+            "nick": prof.get("nickname") or "",
+            "uin": prof.get("userId") or prof.get("accountId") or "",
+            "vip": int(prof.get("vipType") or 0) > 0,
+            "vipType": prof.get("vipType"),
+        }
+
+    def ensure_fresh(self, force=False):
+        global _NE_REFRESH_AT
+        if not (config.load_cookies().get("netease") or {}).get("MUSIC_U"):
+            self.key_ok = False
+            return False
+        if not force and time.time() - _NE_REFRESH_AT < _NE_REFRESH_INTERVAL:
+            return self.key_ok is not False
+        with _NE_REFRESH_LOCK:
+            if not force and time.time() - _NE_REFRESH_AT < _NE_REFRESH_INTERVAL:
+                return self.key_ok is not False
+            ok = self.refresh()
+            _NE_REFRESH_AT = time.time() if ok else time.time() - _NE_REFRESH_INTERVAL + 600
+            return ok
 
     def _get(self, path, params):
         r = self.session.get(self.BASE + path, params=params, timeout=15)
@@ -104,6 +228,7 @@ class Netease:
         return out
 
     def resolve(self, track, br=320000):
+        self.ensure_fresh()
         j = self._get("/api/song/enhance/player/url", {"ids": json.dumps([int(track.id)]), "br": br})
         items = j.get("data") or []
         if items:
@@ -241,8 +366,8 @@ class QQ:
     SEARCH = "https://c.y.qq.com/soso/fcgi-bin/search_for_qq_cp"
     MUSICU = "https://u.y.qq.com/cgi-bin/musicu.fcg"
 
-    def __init__(self):
-        raw = config.load_cookies().get("qq") or {}
+    def __init__(self, raw=None):
+        raw = raw if raw is not None else (config.load_cookies().get("qq") or {})
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": UA, "Referer": "https://y.qq.com/"})
         self.raw = {k: str(v) for k, v in raw.items() if v}
@@ -254,6 +379,102 @@ class QQ:
         self.g_tk = _g_tk(skey) if skey else 5381
         self.last_error = ""
         self.logged_in = bool(self.raw.get("qqmusic_key") or self.raw.get("qm_keyst"))
+        self.key_ok = None
+
+    def refresh(self):
+        key = self.raw.get("qm_keyst") or self.raw.get("qqmusic_key")
+        if self.uin == "0" or not key:
+            self.last_error = "QQ 未登录"
+            self.key_ok = False
+            return False
+        data = {"req1": {"module": "QQConnectLogin.LoginServer", "method": "QQLogin", "param": {
+            "expired_in": 7776000, "musicid": self.uin, "musickey": key}}}
+        raw = json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+        url = ("https://u6.y.qq.com/cgi-bin/musics.fcg?sign=" + _qq_sign(data) +
+               "&format=json&inCharset=utf8&outCharset=utf-8&data=" + urllib.parse.quote(raw))
+        try:
+            r = self.session.get(url, headers={"Referer": "https://y.qq.com/"}, timeout=15)
+            j = r.json()
+        except Exception as exc:
+            self.last_error = repr(exc)
+            self.key_ok = False
+            return False
+        new_key = ((j.get("req1") or {}).get("data") or {}).get("musickey") or ""
+        if not new_key:
+            code = (j.get("req1") or {}).get("code")
+            if self.check_login():
+                self.last_error = f"QQ 自动续期不可用（code {code}），当前 key 仍有效"
+                self.key_ok = True
+                return True
+            self.last_error = f"QQ 续期失败（code {code}），请重新登录"
+            self.key_ok = False
+            return False
+        current = (config.load_cookies().get("qq") or {})
+        current_key = current.get("qm_keyst") or current.get("qqmusic_key")
+        if str(current.get("uin") or "") != self.uin or current_key != key:
+            self.last_error = "QQ cookie 已更新，忽略旧续期"
+            self.key_ok = False
+            return False
+        self.raw["qqmusic_key"] = new_key
+        self.raw["qm_keyst"] = new_key
+        for name in ("qqmusic_key", "qm_keyst"):
+            self.session.cookies.set(name, new_key, domain=".qq.com")
+        try:
+            cookies = config.load_cookies()
+            cookies["qq"] = dict(self.raw)
+            config.save_json(config.COOKIES_FILE, cookies)
+            os.chmod(config.COOKIES_FILE, 0o600)
+        except Exception:
+            pass
+        self.logged_in = True
+        self.key_ok = True
+        self.last_error = ""
+        return True
+
+    def vip_info(self):
+        try:
+            r = self.session.get("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg",
+                                 params={"cid": 205360838, "userid": self.uin, "reqfrom": 1},
+                                 headers={"Referer": "https://y.qq.com/portal/profile.html"},
+                                 timeout=15)
+            j = r.json()
+        except Exception as exc:
+            self.last_error = repr(exc)
+            return {}
+        cr = (j.get("data") or {}).get("creator") or {}
+        return {
+            "nick": cr.get("nick") or "",
+            "uin": self.uin,
+            "vip": None,
+            "vipKnown": False,
+            "lvinfo": cr.get("lvinfo"),
+        }
+
+    def check_login(self):
+        if self.uin == "0":
+            return False
+        try:
+            r = self.session.get("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg",
+                                 params={"cid": 205360838, "userid": self.uin, "reqfrom": 1},
+                                 headers={"Referer": "https://y.qq.com/portal/profile.html"},
+                                 timeout=10)
+            return r.json().get("code") == 0
+        except Exception:
+            return False
+
+    def ensure_fresh(self, force=False):
+        global _QQ_REFRESH_AT
+        if not (self.raw.get("qqmusic_key") or self.raw.get("qm_keyst")):
+            self.key_ok = False
+            return False
+        if not force and time.time() - _QQ_REFRESH_AT < _QQ_REFRESH_INTERVAL:
+            return self.key_ok is not False
+        with _QQ_REFRESH_LOCK:
+            if not force and time.time() - _QQ_REFRESH_AT < _QQ_REFRESH_INTERVAL:
+                return self.key_ok is not False
+            ok = self.refresh()
+            _QQ_REFRESH_AT = time.time() if ok else time.time() - _QQ_REFRESH_INTERVAL + 600
+            return ok
 
     def search(self, query, limit=15):
         r = self.session.get(self.SEARCH, params={
@@ -278,6 +499,7 @@ class QQ:
         return out
 
     def resolve(self, track):
+        self.ensure_fresh()
         body = {
             "req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": {
                 "guid": "10000", "songmid": [track.id], "songtype": [0],
@@ -289,10 +511,16 @@ class QQ:
         r.raise_for_status()
         data = ((r.json().get("req_0") or {}).get("data")) or {}
         sip = data.get("sip") or []
+        result = None
         for item in data.get("midurlinfo") or []:
             purl = item.get("purl")
+            result = item.get("result") or result
             if purl and sip:
                 return sip[0] + purl
+        if result in (104003, "104003"):
+            self.last_error = "QQ 会员已过期/需购买数字专辑，或无版权（104003）"
+        elif not self.last_error:
+            self.last_error = "VIP/无版权或 QQ key 已过期，请重新登录"
         return None
 
     def lyrics(self, track):
