@@ -296,4 +296,4 @@ Windows 说明：
 ./push.sh "feat: 变更说明"    # 指定提交信息
 ```
 
-脚本会 `git add -A`、拒绝疑似 cookie/密钥内容和 `cookies.json`，然后提交/推送。
+不传消息时，脚本会按改动自动生成类似 `update: GUI + login/API + docs` 的提交信息，并附文件统计；也可以手动指定。脚本会 `git add -A`、拒绝疑似 cookie/密钥内容和 `cookies.json`，然后提交/推送。
